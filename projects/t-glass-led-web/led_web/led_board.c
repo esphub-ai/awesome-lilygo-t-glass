@@ -1,0 +1,352 @@
+// SPDX-License-Identifier: MIT
+#include "led_board.h"
+
+#include <assert.h>
+#include <string.h>
+
+#include "driver/gpio.h"
+#include "driver/spi_master.h"
+#include "driver/touch_sens.h"
+#include "esp_heap_caps.h"
+#include "esp_lcd_panel_io.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "led_ui.h"
+#include "lvgl.h"
+
+#define LCD_HOST SPI2_HOST
+#define LVGL_TICK_MS 2
+#define LVGL_BUF_LINES 42
+#define LVGL_BUF_PIXELS (LED_UI_WIDTH * LVGL_BUF_LINES)
+
+static const char *TAG = "board";
+
+static esp_lcd_panel_io_handle_t s_lcd_io;
+static lv_disp_drv_t s_disp_drv;
+static lv_color_t *s_transposed;       // V1 prism: the flushed area, transposed
+static volatile bool s_lvgl_flushing;  // Only LVGL transfers report back to LVGL
+static volatile bool s_touched;        // Set from the touch sensor callbacks
+
+// ---------------------------------------------------------------- JD9613 ---
+
+typedef struct {
+    uint8_t cmd;
+    uint8_t len;
+    uint8_t data[16];
+} lcd_init_cmd_t;
+
+// jd9613_cmd in LILYGO's src/initSequence.cpp (see NOTICE.md), unchanged.
+static const lcd_init_cmd_t k_lcd_init[] = {
+    {0xfe, 1, {0x01}},
+    {0xf7, 3, {0x96, 0x13, 0xa9}},
+    {0x90, 1, {0x01}},
+    {0x2c, 14, {0x19, 0x0b, 0x24, 0x1b, 0x1b, 0x1b, 0xaa, 0x50, 0x01, 0x16, 0x04, 0x04, 0x04, 0xd7}},
+    {0x2d, 3, {0x66, 0x56, 0x55}},
+    {0x2e, 9, {0x24, 0x04, 0x3f, 0x30, 0x30, 0xa8, 0xb8, 0xb8, 0x07}},
+    {0x33, 12, {0x03, 0x03, 0x03, 0x19, 0x19, 0x19, 0x13, 0x13, 0x13, 0x1a, 0x1a, 0x1a}},
+    {0x10, 13, {0x0b, 0x08, 0x64, 0xae, 0x0b, 0x08, 0x64, 0xae, 0x00, 0x80, 0x00, 0x00, 0x01}},
+    {0x11, 5, {0x01, 0x1e, 0x01, 0x1e, 0x00}},
+    {0x03, 5, {0x93, 0x1c, 0x00, 0x01, 0x7e}},
+    {0x19, 1, {0x00}},
+    {0x31, 6, {0x1b, 0x00, 0x06, 0x05, 0x05, 0x05}},
+    {0x35, 4, {0x00, 0x80, 0x80, 0x00}},
+    {0x12, 1, {0x1b}},
+    {0x1a, 8, {0x01, 0x20, 0x00, 0x08, 0x01, 0x06, 0x06, 0x06}},
+    {0x74, 7, {0xbd, 0x00, 0x01, 0x08, 0x01, 0xbb, 0x98}},
+    {0x6c, 9, {0xdc, 0x08, 0x02, 0x01, 0x08, 0x01, 0x30, 0x08, 0x00}},
+    {0x6d, 9, {0xdc, 0x08, 0x02, 0x01, 0x08, 0x02, 0x30, 0x08, 0x00}},
+    {0x76, 9, {0xda, 0x00, 0x02, 0x20, 0x39, 0x80, 0x80, 0x50, 0x05}},
+    {0x6e, 9, {0xdc, 0x00, 0x02, 0x01, 0x00, 0x02, 0x4f, 0x02, 0x00}},
+    {0x6f, 9, {0xdc, 0x00, 0x02, 0x01, 0x00, 0x01, 0x4f, 0x02, 0x00}},
+    {0x80, 7, {0xbd, 0x00, 0x01, 0x08, 0x01, 0xbb, 0x98}},
+    {0x78, 9, {0xdc, 0x08, 0x02, 0x01, 0x08, 0x01, 0x30, 0x08, 0x00}},
+    {0x79, 9, {0xdc, 0x08, 0x02, 0x01, 0x08, 0x02, 0x30, 0x08, 0x00}},
+    {0x82, 9, {0xda, 0x40, 0x02, 0x20, 0x39, 0x00, 0x80, 0x50, 0x05}},
+    {0x7a, 9, {0xdc, 0x00, 0x02, 0x01, 0x00, 0x02, 0x4f, 0x02, 0x00}},
+    {0x7b, 9, {0xdc, 0x00, 0x02, 0x01, 0x00, 0x01, 0x4f, 0x02, 0x00}},
+    {0x84, 10, {0x01, 0x00, 0x09, 0x19, 0x19, 0x19, 0x19, 0x19, 0x19, 0x19}},
+    {0x85, 10, {0x19, 0x19, 0x19, 0x03, 0x02, 0x08, 0x19, 0x19, 0x19, 0x19}},
+    {0x20, 12, {0x20, 0x00, 0x08, 0x00, 0x02, 0x00, 0x40, 0x00, 0x10, 0x00, 0x04, 0x00}},
+    {0x1e, 12, {0x40, 0x00, 0x10, 0x00, 0x04, 0x00, 0x20, 0x00, 0x08, 0x00, 0x02, 0x00}},
+    {0x24, 12, {0x20, 0x00, 0x08, 0x00, 0x02, 0x00, 0x40, 0x00, 0x10, 0x00, 0x04, 0x00}},
+    {0x22, 12, {0x40, 0x00, 0x10, 0x00, 0x04, 0x00, 0x20, 0x00, 0x08, 0x00, 0x02, 0x00}},
+    {0x13, 3, {0x63, 0x52, 0x41}},
+    {0x14, 3, {0x36, 0x25, 0x14}},
+    {0x15, 3, {0x63, 0x52, 0x41}},
+    {0x16, 3, {0x36, 0x25, 0x14}},
+    {0x1d, 3, {0x10, 0x00, 0x00}},
+    {0x2a, 2, {0x0d, 0x07}},
+    {0x27, 6, {0x00, 0x01, 0x02, 0x03, 0x04, 0x05}},
+    {0x28, 6, {0x00, 0x01, 0x02, 0x03, 0x04, 0x05}},
+    {0x26, 2, {0x01, 0x01}},
+    {0x86, 2, {0x01, 0x01}},
+    {0xfe, 1, {0x02}},
+    {0x16, 5, {0x81, 0x43, 0x23, 0x1e, 0x03}},
+    {0xfe, 1, {0x03}},
+    {0x60, 1, {0x01}},
+    {0x61, 15, {0x00, 0x00, 0x00, 0x00, 0x11, 0x00, 0x0d, 0x26, 0x5a, 0x80, 0x80, 0x95, 0xf8, 0x3b, 0x75}},
+    {0x62, 15, {0x21, 0x22, 0x32, 0x43, 0x44, 0xd7, 0x0a, 0x59, 0xa1, 0xe1, 0x52, 0xb7, 0x11, 0x64, 0xb1}},
+    {0x63, 11, {0x54, 0x55, 0x66, 0x06, 0xfb, 0x3f, 0x81, 0xc6, 0x06, 0x45, 0x83}},
+    {0x64, 15, {0x00, 0x00, 0x11, 0x11, 0x21, 0x00, 0x23, 0x6a, 0xf8, 0x63, 0x67, 0x70, 0xa5, 0xdc, 0x02}},
+    {0x65, 15, {0x22, 0x22, 0x32, 0x43, 0x44, 0x24, 0x44, 0x82, 0xc1, 0xf8, 0x61, 0xbf, 0x13, 0x62, 0xad}},
+    {0x66, 11, {0x54, 0x55, 0x65, 0x06, 0xf5, 0x37, 0x76, 0xb8, 0xf5, 0x31, 0x6c}},
+    {0x67, 15, {0x00, 0x10, 0x22, 0x22, 0x22, 0x00, 0x37, 0xa4, 0x7e, 0x22, 0x25, 0x2c, 0x4c, 0x72, 0x9a}},
+    {0x68, 15, {0x22, 0x33, 0x43, 0x44, 0x55, 0xc1, 0xe5, 0x2d, 0x6f, 0xaf, 0x23, 0x8f, 0xf3, 0x50, 0xa6}},
+    {0x69, 11, {0x65, 0x66, 0x77, 0x07, 0xfd, 0x4e, 0x9c, 0xed, 0x39, 0x86, 0xd3}},
+    {0xfe, 1, {0x05}},
+    {0x61, 15, {0x00, 0x31, 0x44, 0x54, 0x55, 0x00, 0x92, 0xb5, 0x88, 0x19, 0x90, 0xe8, 0x3e, 0x71, 0xa5}},
+    {0x62, 15, {0x55, 0x66, 0x76, 0x77, 0x88, 0xce, 0xf2, 0x32, 0x6e, 0xc4, 0x34, 0x8b, 0xd9, 0x2a, 0x7d}},
+    {0x63, 11, {0x98, 0x99, 0xaa, 0x0a, 0xdc, 0x2e, 0x7d, 0xc3, 0x0d, 0x5b, 0x9e}},
+    {0x64, 15, {0x00, 0x31, 0x44, 0x54, 0x55, 0x00, 0xa2, 0xe5, 0xcd, 0x5c, 0x94, 0xcf, 0x09, 0x4a, 0x72}},
+    {0x65, 15, {0x55, 0x65, 0x66, 0x77, 0x87, 0x9c, 0xc2, 0xff, 0x36, 0x6a, 0xec, 0x45, 0x91, 0xd8, 0x20}},
+    {0x66, 11, {0x88, 0x98, 0x99, 0x0a, 0x68, 0xb0, 0xfb, 0x43, 0x8c, 0xd5, 0x0e}},
+    {0x67, 15, {0x00, 0x42, 0x55, 0x55, 0x55, 0x00, 0xcb, 0x62, 0xc5, 0x09, 0x44, 0x72, 0xa9, 0xd6, 0xfd}},
+    {0x68, 15, {0x66, 0x66, 0x77, 0x87, 0x98, 0x21, 0x45, 0x96, 0xed, 0x29, 0x90, 0xee, 0x4b, 0xb1, 0x13}},
+    {0x69, 11, {0x99, 0xaa, 0xba, 0x0b, 0x6a, 0xb8, 0x0d, 0x62, 0xb8, 0x0e, 0x54}},
+    {0xfe, 1, {0x07}},
+    {0x3e, 1, {0x00}},
+    {0x42, 2, {0x03, 0x10}},
+    {0x4a, 1, {0x31}},
+    {0x5c, 1, {0x01}},
+    {0x3c, 6, {0x07, 0x00, 0x24, 0x04, 0x3f, 0xe2}},
+    {0x44, 4, {0x03, 0x40, 0x3f, 0x02}},
+    {0x12, 10, {0xaa, 0xaa, 0xc0, 0xc8, 0xd0, 0xd8, 0xe0, 0xe8, 0xf0, 0xf8}},
+    {0x11, 15, {0xaa, 0xaa, 0xaa, 0x60, 0x68, 0x70, 0x78, 0x80, 0x88, 0x90, 0x98, 0xa0, 0xa8, 0xb0, 0xb8}},
+    {0x10, 15, {0xaa, 0xaa, 0xaa, 0x00, 0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x38, 0x40, 0x48, 0x50, 0x58}},
+    {0x14, 16, {0x03, 0x1f, 0x3f, 0x5f, 0x7f, 0x9f, 0xbf, 0xdf, 0x03, 0x1f, 0x3f, 0x5f, 0x7f, 0x9f, 0xbf, 0xdf}},
+    {0x18, 12, {0x70, 0x1a, 0x22, 0xbb, 0xaa, 0xff, 0x24, 0x71, 0x0f, 0x01, 0x00, 0x03}},
+    {0xfe, 1, {0x00}},
+    {0x3a, 1, {0x55}},
+    {0xc4, 1, {0x80}},
+    {0x2a, 4, {0x00, 0x00, 0x00, 0x7d}},
+    {0x2b, 4, {0x00, 0x00, 0x01, 0x25}},
+    {0x35, 1, {0x00}},
+    {0x53, 1, {0x28}},
+    {0x51, 1, {0xff}},
+};
+
+static void lcd_cmd(uint8_t cmd, const void *data, size_t len)
+{
+    ESP_ERROR_CHECK(esp_lcd_panel_io_tx_param(s_lcd_io, cmd, data, len));
+}
+
+static void lcd_set_window(int x0, int y0, int x1, int y1)
+{
+    const uint8_t caset[4] = {x0 >> 8, x0 & 0xff, x1 >> 8, x1 & 0xff};
+    const uint8_t raset[4] = {y0 >> 8, y0 & 0xff, y1 >> 8, y1 & 0xff};
+    lcd_cmd(0x2A, caset, sizeof(caset));
+    lcd_cmd(0x2B, raset, sizeof(raset));
+}
+
+static bool lcd_color_done(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_data_t *edata, void *ctx)
+{
+    (void)io;
+    (void)edata;
+    (void)ctx;
+    if (s_lvgl_flushing) {
+        s_lvgl_flushing = false;
+        lv_disp_flush_ready(&s_disp_drv);
+    }
+    return false;
+}
+
+static void lcd_init(void *clear_buffer, size_t clear_lines)
+{
+    // Active-low reset, timed as in LILYGO's panel_jd9613_reset().
+    gpio_config_t rst = {.pin_bit_mask = 1ULL << PIN_LCD_RST, .mode = GPIO_MODE_OUTPUT};
+    ESP_ERROR_CHECK(gpio_config(&rst));
+    gpio_set_level(PIN_LCD_RST, 0);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    gpio_set_level(PIN_LCD_RST, 1);
+    vTaskDelay(pdMS_TO_TICKS(100));
+
+    spi_bus_config_t bus = {
+        .mosi_io_num = PIN_LCD_MOSI,
+        .miso_io_num = -1,
+        .sclk_io_num = PIN_LCD_SCK,
+        .quadwp_io_num = -1,
+        .quadhd_io_num = -1,
+        .max_transfer_sz = LVGL_BUF_PIXELS * sizeof(lv_color_t),
+    };
+    ESP_ERROR_CHECK(spi_bus_initialize(LCD_HOST, &bus, SPI_DMA_CH_AUTO));
+
+    esp_lcd_panel_io_spi_config_t io_config = {
+        .cs_gpio_num = PIN_LCD_CS,
+        .dc_gpio_num = PIN_LCD_DC,
+        .spi_mode = 0,
+        .pclk_hz = LCD_PCLK_HZ,
+        .trans_queue_depth = 4,
+        .on_color_trans_done = lcd_color_done,
+        .lcd_cmd_bits = 8,
+        .lcd_param_bits = 8,
+    };
+    ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)LCD_HOST, &io_config, &s_lcd_io));
+
+    for (size_t i = 0; i < sizeof(k_lcd_init) / sizeof(k_lcd_init[0]); ++i) {
+        lcd_cmd(k_lcd_init[i].cmd, k_lcd_init[i].len ? k_lcd_init[i].data : NULL, k_lcd_init[i].len);
+    }
+    // Portrait, RGB, no flip: rotation 0 of LILYGO's driver, as the GlassV2 examples use.
+    const uint8_t madctl = 0x00;
+    lcd_cmd(0x36, &madctl, 1);
+    lcd_cmd(0x11, NULL, 0); // SLPOUT
+    vTaskDelay(pdMS_TO_TICKS(120));
+
+    // Clear the whole panel before it is switched on; only the window is redrawn later.
+    // Each transfer is queued, so the NOP after it waits before the buffer is reused.
+    memset(clear_buffer, 0, LCD_PANEL_WIDTH * clear_lines * sizeof(lv_color_t));
+    for (int y = 0; y < LCD_PANEL_HEIGHT; y += clear_lines) {
+        int lines = LCD_PANEL_HEIGHT - y < (int)clear_lines ? LCD_PANEL_HEIGHT - y : (int)clear_lines;
+        lcd_set_window(0, y, LCD_PANEL_WIDTH - 1, y + lines - 1);
+        ESP_ERROR_CHECK(esp_lcd_panel_io_tx_color(s_lcd_io, 0x2C, clear_buffer,
+                                                  LCD_PANEL_WIDTH * lines * sizeof(lv_color_t)));
+        lcd_cmd(0x00, NULL, 0);
+    }
+    const uint8_t brightness = LCD_BRIGHTNESS;
+    lcd_cmd(0x51, &brightness, 1);
+    lcd_cmd(0x29, NULL, 0); // DISPON
+    vTaskDelay(pdMS_TO_TICKS(120));
+}
+
+// ------------------------------------------------------------------ LVGL ---
+
+// LVGL draws the 126x126 window; it lands on the panel's bottom rows. The V2 prism
+// shows it as drawn. The first prism shows the panel through a mirror turned by a
+// quarter, so window pixel (x, y) goes to panel column y, row 168 + x.
+static void lvgl_flush(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *pixels)
+{
+    (void)drv;
+    int w = area->x2 - area->x1 + 1;
+    int h = area->y2 - area->y1 + 1;
+    const lv_color_t *out = pixels;
+    if (led_ui_prism() == LED_PRISM_V1) {
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                s_transposed[x * h + y] = pixels[y * w + x];
+            }
+        }
+        out = s_transposed;
+        lcd_set_window(area->y1, LCD_WINDOW_ROW + area->x1, area->y2, LCD_WINDOW_ROW + area->x2);
+    } else {
+        lcd_set_window(area->x1, LCD_WINDOW_ROW + area->y1, area->x2, LCD_WINDOW_ROW + area->y2);
+    }
+    s_lvgl_flushing = true;
+    ESP_ERROR_CHECK(esp_lcd_panel_io_tx_color(s_lcd_io, 0x2C, out, (size_t)w * h * sizeof(lv_color_t)));
+}
+
+static void lvgl_tick(void *arg)
+{
+    (void)arg;
+    lv_tick_inc(LVGL_TICK_MS);
+}
+
+static void lvgl_task(void *arg)
+{
+    (void)arg;
+    while (1) {
+        lv_timer_handler();
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+}
+
+void led_board_start_lvgl(void)
+{
+    xTaskCreate(lvgl_task, "lvgl", 6144, NULL, 2, NULL);
+}
+
+// ---------------------------------------------------------- touch button ---
+
+static bool touch_active(touch_sensor_handle_t sens, const touch_active_event_data_t *event, void *ctx)
+{
+    (void)sens;
+    (void)event;
+    (void)ctx;
+    s_touched = true;
+    return false;
+}
+
+static bool touch_inactive(touch_sensor_handle_t sens, const touch_inactive_event_data_t *event, void *ctx)
+{
+    (void)sens;
+    (void)event;
+    (void)ctx;
+    s_touched = false;
+    return false;
+}
+
+static void touch_init(void)
+{
+    // ESP-IDF's touch_sens_basic defaults for touch sensor V2, which match the
+    // Arduino core LILYGO builds with: 500 charge cycles, 0.5 V to 2.2 V.
+    touch_sensor_sample_config_t sample[] = {
+        TOUCH_SENSOR_V2_DEFAULT_SAMPLE_CONFIG(500, TOUCH_VOLT_LIM_L_0V5, TOUCH_VOLT_LIM_H_2V2),
+    };
+    touch_sensor_config_t sens_cfg = TOUCH_SENSOR_DEFAULT_BASIC_CONFIG(1, sample);
+    touch_sensor_handle_t sens;
+    ESP_ERROR_CHECK(touch_sensor_new_controller(&sens_cfg, &sens));
+
+    touch_channel_config_t chan_cfg = {
+        .active_thresh = {TOUCH_ACTIVE_THRESHOLD},
+        .charge_speed = TOUCH_CHARGE_SPEED_7,
+        .init_charge_volt = TOUCH_INIT_CHARGE_VOLT_DEFAULT,
+    };
+    touch_channel_handle_t chan;
+    ESP_ERROR_CHECK(touch_sensor_new_channel(sens, TOUCH_CHANNEL, &chan_cfg, &chan));
+
+    touch_sensor_filter_config_t filter = TOUCH_SENSOR_DEFAULT_FILTER_CONFIG();
+    ESP_ERROR_CHECK(touch_sensor_config_filter(sens, &filter));
+
+    // A few scans give the benchmark a starting value before the callbacks run.
+    ESP_ERROR_CHECK(touch_sensor_enable(sens));
+    for (int i = 0; i < 3; ++i) {
+        ESP_ERROR_CHECK(touch_sensor_trigger_oneshot_scanning(sens, 2000));
+    }
+    ESP_ERROR_CHECK(touch_sensor_disable(sens));
+    uint32_t benchmark = 0;
+    touch_channel_read_data(chan, TOUCH_CHAN_DATA_TYPE_BENCHMARK, &benchmark);
+    ESP_LOGI(TAG, "Touch button on GPIO%d: benchmark %u, threshold %d", PIN_TOUCH_BUTTON, (unsigned)benchmark,
+             TOUCH_ACTIVE_THRESHOLD);
+
+    touch_event_callbacks_t callbacks = {.on_active = touch_active, .on_inactive = touch_inactive};
+    ESP_ERROR_CHECK(touch_sensor_register_callbacks(sens, &callbacks, NULL));
+    ESP_ERROR_CHECK(touch_sensor_enable(sens));
+    ESP_ERROR_CHECK(touch_sensor_start_continuous_scanning(sens));
+}
+
+bool led_board_button_pressed(void)
+{
+    return s_touched;
+}
+
+// ----------------------------------------------------------------- setup ---
+
+void led_board_init(void)
+{
+    gpio_config_t motor = {.pin_bit_mask = 1ULL << PIN_VIBRATION, .mode = GPIO_MODE_OUTPUT};
+    ESP_ERROR_CHECK(gpio_config(&motor));
+    gpio_set_level(PIN_VIBRATION, 0);
+
+    lv_color_t *buf1 = heap_caps_malloc(LVGL_BUF_PIXELS * sizeof(lv_color_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    lv_color_t *buf2 = heap_caps_malloc(LVGL_BUF_PIXELS * sizeof(lv_color_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    s_transposed = heap_caps_malloc(LVGL_BUF_PIXELS * sizeof(lv_color_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    assert(buf1 && buf2 && s_transposed);
+
+    lcd_init(buf1, LVGL_BUF_PIXELS / LCD_PANEL_WIDTH);
+    touch_init();
+
+    lv_init();
+    static lv_disp_draw_buf_t draw_buf;
+    lv_disp_draw_buf_init(&draw_buf, buf1, buf2, LVGL_BUF_PIXELS);
+    lv_disp_drv_init(&s_disp_drv);
+    s_disp_drv.draw_buf = &draw_buf;
+    s_disp_drv.flush_cb = lvgl_flush;
+    s_disp_drv.hor_res = LED_UI_WIDTH;
+    s_disp_drv.ver_res = LED_UI_HEIGHT;
+    lv_disp_drv_register(&s_disp_drv);
+
+    const esp_timer_create_args_t tick_args = {.callback = lvgl_tick, .name = "lvgl_tick"};
+    esp_timer_handle_t tick;
+    ESP_ERROR_CHECK(esp_timer_create(&tick_args, &tick));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(tick, LVGL_TICK_MS * 1000));
+}
