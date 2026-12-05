@@ -1,0 +1,29 @@
+{
+  "id": "e9e7c911-b684-4309-a017-e9413e61ea74",
+  "name": "T-Glass LED Web",
+  "description": "Turn the 1.1\" AMOLED of the LILYGO T-Glass into a virtual lamp and control it from the side touch button, a web page or EspHub. The glasses have no programmable LED, so the 126x126 window seen through the prism shows a glowing lamp with the effect, color, brightness and web address. Tap the touch button for the next effect (Rainbow, Breathe, Solid, Blink, Candle, Off) and hold it for the next color. The web page sets the effect, color and brightness on the LAN at http://<device-ip>/ or from anywhere at https://<device-slug>.esphub.sh through the EspHub tunnel, signed in with the EspHub account that owns the glasses. EspHub messages (devices_send) and the led console command do the same. Units with LILYGO's first prism can switch the window layout with \"prism\": \"v1\". Settings survive a restart. Wi-Fi uses the networks saved in EspHub.",
+  "boards": [
+    "lilygo/t-glass"
+  ],
+  "tags": [
+    "display",
+    "lvgl",
+    "interactive"
+  ],
+  "author_id": "esphub",
+  "images": [
+    {
+      "file": "images/cover.png",
+      "is_cover": true
+    },
+    {
+      "file": "images/web.png"
+    },
+    {
+      "file": "images/candle.png"
+    },
+    {
+      "file": "images/solid-red.png"
+    }
+  ]
+}

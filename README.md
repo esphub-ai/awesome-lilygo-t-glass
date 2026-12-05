@@ -8,10 +8,11 @@ EspHub projects and firmware examples for LILYGO T-Glass.
 |---|---|---|---|---|
 | `lilygo/t-glass` | LILYGO T-Glass | `esp32s3` | 4 MB (Quad) | 2 MB (Quad) |
 
-## Projects (0)
+## Projects (1)
 
 | Slug | Name | Boards | EspHub Project ID |
 |---|---|---|---|
+| [t-glass-led-web](projects/t-glass-led-web) | T-Glass LED Web | `lilygo/t-glass` | `e9e7c911-b684-4309-a017-e9413e61ea74` |
 
 ## Local Validation & Build
 
